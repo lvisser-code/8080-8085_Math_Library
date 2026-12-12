@@ -9,8 +9,8 @@
 ; in the range: [-32767, +32767].  The value -32768 is invalid.
 ;
 ; Procedures & execution times (2 MHz 8080)
-;   IADD  HL = HL + DE          20 to 29 uS
-;   ISUB  HL = HL - DE          56 to 59 uS
+;   IADD  HL = HL + DE          20 to 42 uS
+;   ISUB  HL = HL - DE          65 to 74 uS
 ;   IMUL  HL = HL * DE          150 to 553 uS
 ;   IDIV  HL = HL / DE          330 to 3082 uS
 ;   IABS  HL = |HL|
@@ -42,6 +42,10 @@ IADD:   MOV A,D         ;Clear Z flag if addend signs differ
         RAR             ;If signs same then XOR CY with sign of result
         XRA H           ;Now A is negative if overflow
         JM ERROF        ;Check for overflow error
+        MOV A,H         ;Check for 8000H result (invalid) error
+        XRI 80H
+        ORA L
+        JZ ERROF
         RET
 
 
@@ -68,7 +72,11 @@ ISUB:   PUSH  B
         MOV A,C         ;Exclusive or CY with sign of result
         XRA H           ;Now A msb = 0 if overflow
         JP ERRUF        ;Check for underflow.
-ISUB1:  POP B
+ISUB1:  MOV A,H         ;Check for 8000H result (invalid) error
+        XRI 80H
+        ORA L
+        JZ ERRUF
+        POP B
         RET
 
 
@@ -138,8 +146,9 @@ IDIV:   PUSH B
         MOV A,D         ;Check for divide by zero
         ORA E
         JZ  ERROF       ;If zero, then branch to error handler
+        MOV C,H         ;We need to save dividend sign (later PUSH B)
         CALL ISWP       ;Compute result sign in B and swap(|DE|&|HL|)
-        PUSH B          ;Save result sign byte
+        PUSH B          ;Save quotient & dividend sign bytes
         MOV C,E         ;Move dividend (REMainder) to BC
         MOV B,D
         LXI D,0         ;Initialize QUOtient on Top Of Stack (TOS)
@@ -151,7 +160,7 @@ IDIV1:  DAD H           ;Left shift POS
         DAD H           ;Left shift DIV
         CALL IDIVC      ;Compare DIV to REM
         XCHG            ;Now BC=REM, DE=DIV, HL=POS, TOS=QUO
-        JNC IDIV1       ;Loop if DIV < REM
+        JNC IDIV1       ;Loop if DIV <= REM
         XCHG
 IDIV2:  XCHG            ;Now BC=REM, DE=DIV, HL=POS, TOS=QUO
         CALL IDIVR      ;Right shift POS
@@ -173,15 +182,22 @@ IDIV2:  XCHG            ;Now BC=REM, DE=DIV, HL=POS, TOS=QUO
 IDIV3:  POP H           ;HL = QUOtient from TOS
         MOV E,C         ;DE = REMainder
         MOV D,B
-        POP B           ;Recall sign byte for result
-        JMP IFNL        ;Compute final sign of result and return
+        POP B           ;Recall B = quotient sign, C = dividend sign
+        MOV A,C         ;Examine original H sign...
+        ORA A
+        JP IFNL         ;...if positive then go compute result sign
+        XCHG            ;...else HL = REM, DE = QUO
+        CALL INEG       ;REM = -REM (B is preserved)
+        XCHG            ;HL = QUO, DE = REM
+        JMP IFNL        ;Compute sign of quotient and return
+
 ;Compare BC to HL.  Flags S and Z set per result of BC - HL
 IDIVC:  MOV A,C
         SUB L
         MOV A,B
         SBB H           ;Sign, Zero now reflect BC - HL
         RET
-;Right shift HL, remainder returned in CY
+;Right shift HL
 IDIVR:  XRA A
         MOV A,H
         RAR
@@ -195,6 +211,7 @@ IDIVR:  XRA A
 
 ;------------------------------- INEG ---------------------------------
 ; Integer negation.  Returns -HL.  Note -(-32768) causes overflow.
+; Reg A trashed.
 ;----------------------------------------------------------------------
 INEG:   MOV A,H         ;If HL = -32768...
         CPI 80H
@@ -215,24 +232,43 @@ INEG2:  MOV A,H         ;Form 2s complement of HL
 ;------------------------------- ICMP ---------------------------------
 ; Integer compare.  Flags S and Z set per result of HL - DE
 ; Z flag is set if result is zero, S flag set if result is negative.
+; HL and DE unchanged.  Reg A trashed.  CY is undefined.
 ;----------------------------------------------------------------------
-ICMP:   MOV A,L         ;Subtract DE from HL
+ICMP:   MOV A,H         ;Check whether HL & DE have different signs
+        XRA D
+        JP ICMP1        ;Branch if same signs
+        MOV A,H         ;Signs differ, so S = msb(H)...
+        ORI 1           ;...and Z = 0
+        RET
+ICMP1:  MOV A,L         ;Same signs, so HL - DE can't overflow
         SUB E
         MOV A,H
-        SBB D           ;Flags now set
-        RET             ;Return with HL and DE unchanged.
+        SBB D           ;A = high byte of difference
+        RNZ             ;If non-zero, S & Z are correct
+        MOV A,L
+        SUB E           ;A = low byte of difference
+        RZ              ;Both bytes zero: Z=1, S=0
+        SUB A           ;Difference is 0001h..00FFh...
+        INR A           ;...so force S=0, Z=0
+        RET
+
+
+;------------------------------- IABS ---------------------------------
+; HL = |HL| absolute value.  A trashed.
+;----------------------------------------------------------------------
+IABS:   MOV A,H
+        ORA A
+        RP
+        JMP INEG
 
 
 ;------------------------------- IFLG ---------------------------------
-; Flags S and Z set per contents of HL
+; Flags S and Z set per contents of HL, A trashed, CY=0
 ;----------------------------------------------------------------------
-IFLG:   SUB A           ;Clear Flags
-        ADD H           ;Set flags per high byte
-        RNZ             ;Done if non-zero
-        ADD L           ;Else check if low byte is zero
-        RZ              ;Done if zero
-        SUB A           ;Else set S=0 and Z=0
-        INR A
+IFLG:   SUB A           ;A = 0
+        CMP L           ;CY = 1 if L <> 0 (0 - L borrows)
+        ADC A           ;A = 01h if L <> 0, else 00h
+        ORA H           ;A = H OR that bit; sets S & Z, clears CY
         RET
 
 
@@ -294,7 +330,7 @@ ID2B4:  CPI 0FBH        ;Is it "+"?
 ;------------------------------- IB2D ---------------------------------
 ; Convert binary number to ASCII decimal
 ; On call: HL = binary number, DE = ptr to string location
-; On retn: string 0 terminated, A = number of characters.
+; On retn: string 0 terminated, A = number of characters + terminator
 ;----------------------------------------------------------------------
 IB2D:   PUSH B
         PUSH D
