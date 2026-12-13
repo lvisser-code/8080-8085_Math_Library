@@ -11,9 +11,9 @@
 ; Procedures & execution times (2 MHz 8080)
 ;   UADD  HL = HL + DE          16 uS
 ;   USUB  HL = HL - DE          25 uS
-;   UMUL  HL = HL * DE          112 to 372 uS
-;   UDIV  HL = HL / DE          282 to 2233 uS
-;   UCMP  S & Z FLAGS SET TO REFLECT HL - DE
+;   UMUL  HL = HL * DE          48 to 349 uS
+;   UDIV  HL = HL / DE          46 to 2236 uS
+;   UCMP  CY & Z FLAGS SET TO REFLECT HL - DE
 ;   UD2B  DECIMAL NUMBER IS CONVERTED TO BINARY
 ;   UB2D  BINARY NUMBER IS CONVERTED TO DECIMAL
 ;
@@ -56,7 +56,7 @@ USUB:   MOV A,L         ;Get low byte of minuend
 UMUL:   PUSH D
         XRA A           ;Test for HL less than 256
         ADD H
-        JZ UMUL1        ;Branch if HL less than
+        JZ UMUL1        ;Branch if HL less than 256
         XRA A
         ADD D           ;Else, DE must be < 256...
         JNZ ERROF       ;...or overflow would result
@@ -68,11 +68,14 @@ UMUL2:  ORA A           ;Clear carry
         JNC UMUL3       ;If bit shifted out was 0, skip
         DAD D           ;Else, add multiplicand to partial product
         JC  ERROF       ;...while checking for overflow
-UMUL3:  XCHG
-        DAD H           ;Shift multiplicand left 1 bit...
+UMUL3:  ORA A           ;Check for zero multiplier
+        JZ UMUL4
         XCHG
-        JNZ UMUL2       ;Branch to top of loop if mult is non-0
-        POP D
+        DAD H           ;Shift multiplicand left 1 bit
+        XCHG
+        JNC UMUL2       ;Loop if no bit shifted out...
+        JMP ERROF       ;...else overflow
+UMUL4:  POP D
         RET
 
 
@@ -164,7 +167,7 @@ UDIVF2: XRA A           ;Clear CY
         RET
 
 
-;Right shift HL, remainder returned in CY, Z set if zero
+;Right shift HL, Z set if zero
 UDIVR:  XRA A           ;Clear CY
         MOV A,H         ;Shift H
         RAR
@@ -177,20 +180,22 @@ UDIVR:  XRA A           ;Clear CY
 
 
 ;------------------------------- UCMP ---------------------------------
-; Integer compare.  Flags CY and Z set per result of HL - DE
-; Sets CY flag if HL < DE (unsigned comparison).
+; Integer compare (unsigned).  Flags CY and Z set per result of HL - DE
+; Sets Z if HL = DE, CY flag if HL < DE. Register A trashed.
 ;----------------------------------------------------------------------
-UCMP:   MOV A,L         ;Subtract DE from HL
-        SUB E
-        MOV A,H
-        SBB D           ;Flags now set
-        RET             ;Return with HL & DE unchanged
+UCMP:   MOV A,H         ;Compare high bytes first
+        CMP D
+        RNZ             ;If they differ, the flags are set
+        MOV A,L         ;Else compare low bytes
+        CMP E           ;Flags now set
+        RET
 
 
 ;------------------------------- UD2B ---------------------------------
 ; Convert decimal number to binary
 ; On call: DE = ptr to decimal number in ASCII
 ; On retn: HL = binary result, DE is advanced past decimal number.
+;          Registers A and C trashed.
 ;----------------------------------------------------------------------
 UD2B:   LDAX D          ;Skip any leading blanks
         INX D
@@ -217,8 +222,9 @@ UD2B1:  LDAX D          ;Fetch next ascii character
 
 ;------------------------------- UB2D ---------------------------------
 ; Convert binary number to ASCII decimal
-; On call: HL = binary number, DE = ptr to string location
-; On retn: string 0 terminated, A = number of characters.
+; On call: HL = binary number, DE = ptr to string location (6 byte 
+;          buffer)
+; On retn: string 0 terminated, A = number of characters + terminator.
 ;----------------------------------------------------------------------
 UB2D:   PUSH B
         PUSH D
